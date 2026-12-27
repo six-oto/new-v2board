@@ -9,11 +9,14 @@ class Singbox
     private $servers;
     private $user;
     private $config;
+    // v3board：客户端版本号（从 UA 解析），决定能否下发 1.13 才有的字段
+    private $version;
 
     public function __construct($user, $servers, array $options = null)
     {
         $this->user = $user;
         $this->servers = $servers;
+        $this->version = $options['version'] ?? null;
     }
 
     public function handle()
@@ -50,6 +53,7 @@ class Singbox
             if ($item['type'] === 'v2node') {
                 $item['type'] = $item['protocol'];
             }
+            $built = count($proxies);
             switch ($item['type']) {
                 case 'shadowsocks':
                     $ssConfig = $this->buildShadowsocks($this->user['uuid'], $item);
@@ -84,6 +88,8 @@ class Singbox
                     $proxies[] = $hysteria2Config;
                     break;
             }
+            // v3board：补全 uTLS 指纹与自签证书公钥固定
+            if (count($proxies) > $built) Helper::applySingboxTls($proxies[count($proxies) - 1], $item, $this->version);
         }
     
         return $proxies;
@@ -376,12 +382,12 @@ class Singbox
             ],
             'server_name' => $server['server_name'] ?? ($tlsSettings['server_name'] ?? '')
         ];
-        if ($server['tls_settings']) {
-            if ($server['tls'] == 2) {
+        if (!empty($server['tls_settings'])) {
+            if (($server['tls'] ?? 0) == 2) {
                 $tlsConfig['reality'] = [
                     'enabled' => true,
-                    'public_key' => $tlsSettings['public_key'],
-                    'short_id' => $tlsSettings['short_id']
+                    'public_key' => $tlsSettings['public_key'] ?? '',
+                    'short_id' => $tlsSettings['short_id'] ?? ''
                 ];
             }
             $tlsConfig['utls'] = [
@@ -391,26 +397,28 @@ class Singbox
         }
         $array['tls'] = $tlsConfig;
 
-        if ($server['network'] === 'tcp') {
-            $tcpSettings = $server['network_settings'];
+        $network = $server['network'] ?? null;
+        $networkSettings = $server['network_settings'] ?? null;
+        if ($network === 'tcp') {
+            $tcpSettings = $networkSettings;
             if (isset($tcpSettings['header']['type']) && $tcpSettings['header']['type'] == 'http') $array['transport']['type'] = $tcpSettings['header']['type'];
             if (isset($tcpSettings['header']['request']['headers']['Host'])) $array['transport']['host'] = $tcpSettings['header']['request']['headers']['Host'];
             if (isset($tcpSettings['header']['request']['path'][0])) $array['transport']['path'] = $tcpSettings['header']['request']['path'][0];
         }
-        if ($server['network'] === 'ws') {
+        if ($network === 'ws') {
             $array['transport']['type'] ='ws';
-            if ($server['network_settings']) {
-                $wsSettings = $server['network_settings'];
+            if ($networkSettings) {
+                $wsSettings = $networkSettings;
                 if (isset($wsSettings['path']) && !empty($wsSettings['path'])) $array['transport']['path'] = $wsSettings['path'];
                 if (isset($wsSettings['headers']['Host']) && !empty($wsSettings['headers']['Host'])) $array['transport']['headers'] = ['Host' => array($wsSettings['headers']['Host'])];
                 $array['transport']['max_early_data'] = 2048;
                 $array['transport']['early_data_header_name'] = 'Sec-WebSocket-Protocol';
             }
         }
-        if ($server['network'] === 'grpc') {
+        if ($network === 'grpc') {
             $array['transport']['type'] ='grpc';
-            if ($server['network_settings']) {
-                $grpcSettings = $server['network_settings'];
+            if ($networkSettings) {
+                $grpcSettings = $networkSettings;
                 if (isset($grpcSettings['serviceName'])) $array['transport']['service_name'] = $grpcSettings['serviceName'];
             }
         }

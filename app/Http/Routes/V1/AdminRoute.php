@@ -18,6 +18,10 @@ class AdminRoute
             $router->get ('/config/getThemeTemplate', 'V1\\Admin\\ConfigController@getThemeTemplate');
             $router->post('/config/setTelegramWebhook', 'V1\\Admin\\ConfigController@setTelegramWebhook');
             $router->post('/config/testSendMail', 'V1\\Admin\\ConfigController@testSendMail');
+            $router->get ('/config/fetchDomainRewriteRules', 'V1\\Admin\\ConfigController@fetchDomainRewriteRules');
+            $router->post('/config/saveDomainRewriteRules', 'V1\\Admin\\ConfigController@saveDomainRewriteRules');
+            $router->get ('/config/fetchSubscribeNodeWhitelistRules', 'V1\\Admin\\ConfigController@fetchSubscribeNodeWhitelistRules');
+            $router->post('/config/saveSubscribeNodeWhitelistRules', 'V1\\Admin\\ConfigController@saveSubscribeNodeWhitelistRules');
             // Plan
             $router->get ('/plan/fetch', 'V1\\Admin\\PlanController@fetch');
             $router->post('/plan/save', 'V1\\Admin\\PlanController@save');
@@ -116,6 +120,8 @@ class AdminRoute
             $router->post('/user/delUser', 'V1\\Admin\\UserController@delUser');
             $router->post('/user/allDel', 'V1\\Admin\\UserController@allDel');
             $router->post('/user/setInviteUser', 'V1\\Admin\\UserController@setInviteUser');
+            // NewPeriodLog
+            $router->get ('/newPeriodLog/fetch', 'V1\\Admin\\NewPeriodLogController@fetch');
             // Stat
             $router->get ('/stat/getStat', 'V1\\Admin\\StatController@getStat');
             $router->get ('/stat/getOverride', 'V1\\Admin\\StatController@getOverride');
@@ -171,6 +177,19 @@ class AdminRoute
             $router->get ('/theme/getThemes', 'V1\\Admin\\ThemeController@getThemes');
             $router->post('/theme/saveThemeConfig', 'V1\\Admin\\ThemeController@saveThemeConfig');
             $router->post('/theme/getThemeConfig', 'V1\\Admin\\ThemeController@getThemeConfig');
+            // InsiderGuard（风控中心）
+            $router->get ('/insiderGuard/overview', 'V1\\Admin\\InsiderGuardController@overview');
+            $router->get ('/insiderGuard/users', 'V1\\Admin\\InsiderGuardController@users');
+            $router->get ('/insiderGuard/events', 'V1\\Admin\\InsiderGuardController@events');
+            $router->get ('/insiderGuard/userDetail', 'V1\\Admin\\InsiderGuardController@userDetail');
+            $router->post('/insiderGuard/review', 'V1\\Admin\\InsiderGuardController@review');
+            $router->post('/insiderGuard/restrict', 'V1\\Admin\\InsiderGuardController@restrict');
+            $router->post('/insiderGuard/release', 'V1\\Admin\\InsiderGuardController@release');
+            $router->post('/insiderGuard/nodeIncident', 'V1\\Admin\\InsiderGuardController@nodeIncident');
+            $router->get ('/insiderGuard/candidates', 'V1\\Admin\\InsiderGuardController@candidates');
+            $router->get ('/insiderGuard/timeline', 'V1\\Admin\\InsiderGuardController@timeline');
+            $router->get ('/insiderGuard/health', 'V1\\Admin\\InsiderGuardController@health');
+            $router->post('/insiderGuard/healthCheck', 'V1\\Admin\\InsiderGuardController@healthCheck')->middleware('throttle:10,1');
         });
     }
 }

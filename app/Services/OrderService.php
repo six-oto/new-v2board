@@ -3,10 +3,12 @@
 namespace App\Services;
 
 use App\Jobs\OrderHandleJob;
+use App\Models\NewPeriodLog;
 use App\Models\Order;
 use App\Models\Plan;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class OrderService
 {
@@ -29,19 +31,27 @@ class OrderService
     public function open()
     {
         $order = $this->order;
-        $this->user = User::find($order->user_id);
+        DB::beginTransaction();
+        // 对订单行加锁并二次确认仍为「开通中」，防止支付回调、定时任务、多个队列进程并发重复开通
+        if (!$this->lockOrderForOpen()) {
+            DB::rollBack();
+            return;
+        }
+        $this->user = User::lockForUpdate()->find($order->user_id);
+        if (!$this->user) {
+            DB::rollBack();
+            abort(500, '用户不存在');
+        }
         if ($order->type == 9) {
-            DB::beginTransaction();
             $this->user->balance += $order->total_amount + $this->getbounus($order->total_amount);
 
             if (!$this->user->save()) {
                 DB::rollBack();
                 abort(500, '充值失败');
             }
-            $order->status = 3;
-            if (!$order->save()) {
+            if (!Order::where('id', $order->id)->where('status', 1)->update(['status' => 3])) {
                 DB::rollBack();
-                abort(500, '充值失败');
+                return;
             }
             DB::commit();
             return;
@@ -52,7 +62,6 @@ class OrderService
         if ($order->refund_amount) {
             $this->user->balance = $this->user->balance + $order->refund_amount;
         }
-        DB::beginTransaction();
         if ($order->surplus_order_ids) {
             try {
                 Order::whereIn('id', $order->surplus_order_ids)->update([
@@ -63,6 +72,8 @@ class OrderService
                 abort(500, '开通失败');
             }
         }
+        $planChangeSnapshot = (int)$order->type === 3 ? $this->getPlanChangeSnapshot($order) : null;
+
         switch ((string)$order->period) {
             case 'onetime_price':
                 $this->buyByOneTime($order, $plan);
@@ -92,13 +103,52 @@ class OrderService
             DB::rollBack();
             abort(500, '开通失败');
         }
-        $order->status = 3;
-        if (!$order->save()) {
+        if (!Order::where('id', $order->id)->where('status', 1)->update(['status' => 3])) {
             DB::rollBack();
-            abort(500, '开通失败');
+            return;
+        }
+
+        if ($planChangeSnapshot) {
+            $planChangeSnapshot['new_expired_at'] = (int)$this->user->expired_at;
+            if (!$this->recordPlanChange($planChangeSnapshot)) {
+                DB::rollBack();
+                abort(500, '开通失败');
+            }
         }
 
         DB::commit();
+    }
+
+    private function getPlanChangeSnapshot(Order $order)
+    {
+        return [
+            'user_id' => $this->user->id,
+            'type' => NewPeriodLog::TYPE_PLAN_CHANGE,
+            'order_id' => $order->id,
+            'plan_id' => $this->user->plan_id,
+            'new_plan_id' => $order->plan_id,
+            'deduct_days' => 0,
+            // 一次性订阅的 expired_at 为 NULL，统一记 0
+            'old_expired_at' => (int)$this->user->expired_at,
+            'new_expired_at' => 0,
+            'u' => $this->user->u,
+            'd' => $this->user->d,
+            'transfer_enable' => $this->user->transfer_enable
+        ];
+    }
+
+    private function recordPlanChange(array $snapshot)
+    {
+        try {
+            $exists = NewPeriodLog::where('order_id', $snapshot['order_id'])
+                ->where('type', NewPeriodLog::TYPE_PLAN_CHANGE)
+                ->exists();
+            if ($exists) return true;
+            return (bool)NewPeriodLog::create($snapshot);
+        } catch (\Exception $e) {
+            Log::error('planChangeLog create failed: order_id=' . $snapshot['order_id'] . ' ' . $e->getMessage());
+            return false;
+        }
     }
 
 
@@ -258,10 +308,65 @@ class OrderService
     {
         $order = $this->order;
         if ($order->status !== 0) return true;
+        // 条件更新：只有仍为「待支付」的订单才能进入「开通中」，
+        // 避免与取消操作并发时把已取消（余额已退还）的订单覆盖回已支付并开通
+        $paidAt = time();
+        $affected = Order::where('id', $order->id)
+            ->where('status', 0)
+            ->update([
+                'status' => 1,
+                'paid_at' => $paidAt,
+                'callback_no' => $callbackNo
+            ]);
+        if ($affected !== 1) return false;
         $order->status = 1;
-        $order->paid_at = time();
+        $order->paid_at = $paidAt;
         $order->callback_no = $callbackNo;
-        if (!$order->save()) return false;
+        $order->syncOriginal();
+        try {
+            OrderHandleJob::dispatch($order->trade_no);
+        } catch (\Exception $e) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * 已取消订单补单：已取消(2) -> 开通中(1)，并记录管理员备注作为标注
+     * 取消时已退还的余额需重新扣回，余额不足则整体失败，由管理员先处理用户余额后再补单
+     */
+    public function paidFromCancelled(string $callbackNo, string $remark): bool
+    {
+        $order = $this->order;
+        if ($order->status !== 2) return false;
+        if (!User::where('id', $order->user_id)->exists()) abort(500, '用户不存在，无法补单');
+        $paidAt = time();
+        DB::beginTransaction();
+        $affected = Order::where('id', $order->id)
+            ->where('status', 2)
+            ->update([
+                'status' => 1,
+                'paid_at' => $paidAt,
+                'callback_no' => $callbackNo,
+                'remark' => $remark
+            ]);
+        if ($affected !== 1) {
+            DB::rollBack();
+            return false;
+        }
+        if ($order->balance_amount) {
+            $userService = new UserService();
+            if (!$userService->addBalance($order->user_id, -$order->balance_amount)) {
+                DB::rollBack();
+                abort(500, '用户余额不足，无法扣回该订单取消时退还的余额 ' . number_format($order->balance_amount / 100, 2) . ' 元，请先调整用户余额后再补单');
+            }
+        }
+        DB::commit();
+        $order->status = 1;
+        $order->paid_at = $paidAt;
+        $order->callback_no = $callbackNo;
+        $order->remark = $remark;
+        $order->syncOriginal();
         try {
             OrderHandleJob::dispatch($order->trade_no);
         } catch (\Exception $e) {
@@ -274,8 +379,13 @@ class OrderService
     {
         $order = $this->order;
         DB::beginTransaction();
-        $order->status = 2;
-        if (!$order->save()) {
+        $affected = Order::where('id', $order->id)
+            ->where('status', 0)
+            ->update([
+                'status' => 2
+            ]);
+
+        if ($affected !== 1) {
             DB::rollBack();
             return false;
         }
@@ -288,6 +398,15 @@ class OrderService
         }
         DB::commit();
         return true;
+    }
+
+    /**
+     * 开通前对订单加行锁并二次确认状态为「开通中」，保证同一订单只会被开通一次（需在事务内调用）
+     */
+    private function lockOrderForOpen(): bool
+    {
+        $locked = Order::where('id', $this->order->id)->lockForUpdate()->first();
+        return $locked && (int)$locked->status === 1;
     }
 
     private function setSpeedLimit($speedLimit)

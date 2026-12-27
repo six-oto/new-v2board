@@ -36,13 +36,23 @@ class Kernel extends ConsoleKernel
         $schedule->command('check:commission')->everyFifteenMinutes();
         $schedule->command('check:ticket')->everyMinute();
         $schedule->command('check:renewal')->dailyAt('22:30');
+        $schedule->command('check:server')->everyMinute()->withoutOverlapping();
+        $schedule->command('check:server --report')->hourly();
         // reset
         $schedule->command('reset:traffic')->daily();
         $schedule->command('reset:log')->daily();
         // send
         $schedule->command('send:remindMail')->dailyAt('11:30');
+        // checkin
+        // $schedule->command('checkin:clear-cache')->dailyAt('00:00');
         // horizon metrics
         $schedule->command('horizon:snapshot')->everyFiveMinutes();
+        // insider guard（风控中心）
+        $schedule->command('insider-guard:health')->everyFiveMinutes()->withoutOverlapping(60)
+            ->when(function () {
+                return (int) config('v2board.insider_guard_health_enable', 0) === 1;
+            });
+        $schedule->command('insider-guard:cleanup')->hourly()->withoutOverlapping(30);
     }
 
     /**

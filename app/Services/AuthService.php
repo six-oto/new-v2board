@@ -26,10 +26,14 @@ class AuthService
             'id' => $this->user->id,
             'session' => $guid,
         ], config('app.key'), 'HS256');
+        
+        // 检查是否是 Telegram 登录（通过请求头判断）
+        $isTelegramLogin = $request->header('X-Telegram-Login') === 'true';
+        
         self::addSession($this->user->id, $guid, [
-            'ip' => $request->ip(),
+            'ip' => $isTelegramLogin ? 'Telegram登录' : ($request->ip() ?: '未知IP'),
             'login_at' => time(),
-            'ua' => $request->userAgent(),
+            'ua' => $request->userAgent() ?: ($isTelegramLogin ? 'Telegram Bot' : '未知设备'),
             'auth_data' => $authData
         ]);
         return [
@@ -42,6 +46,9 @@ class AuthService
     public static function decryptAuthData($jwt)
     {
         try {
+            if (!is_string($jwt) || $jwt === '') {
+                return false;
+            }
             if (!Cache::has($jwt)) {
                 $data = (array)JWT::decode($jwt, new Key(config('app.key'), 'HS256'));
                 if (!self::checkSession($data['id'], $data['session'])) return false;

@@ -8,9 +8,12 @@ use App\Http\Requests\User\UserRedeemGiftCard;
 use App\Http\Requests\User\UserTransfer;
 use App\Http\Requests\User\UserUpdate;
 use App\Models\Giftcard;
+use App\Models\InviteCode;
+use App\Models\NewPeriodLog;
 use App\Models\Order;
 use App\Models\Plan;
 use App\Models\Ticket;
+use App\Models\TicketMessage;
 use App\Models\User;
 use App\Services\AuthService;
 use App\Services\OrderService;
@@ -131,6 +134,9 @@ class UserController extends Controller
                 $reset_day = $reset_period;
             }
             if ($user->expired_at !== null && ($reset_period + 1) * 86400 < $user->expired_at - time()) {
+                $oldExpiredAt = $user->expired_at;
+                $oldU = $user->u;
+                $oldD = $user->d;
                 if (!$user->update(
                     [
                         'expired_at' => $user->expired_at - $reset_day * 86400,
@@ -138,6 +144,22 @@ class UserController extends Controller
                         'd' => 0
                     ]
                 )) {
+                    throw new \Exception(__('Save failed'));
+                }
+                try {
+                    NewPeriodLog::create([
+                        'user_id' => $user->id,
+                        'plan_id' => $user->plan_id,
+                        'deduct_days' => $reset_day,
+                        'old_expired_at' => $oldExpiredAt,
+                        'new_expired_at' => $oldExpiredAt - $reset_day * 86400,
+                        'u' => $oldU,
+                        'd' => $oldD,
+                        'transfer_enable' => $user->transfer_enable
+                    ]);
+                } catch (\Exception $e) {
+                    // 记录失败时整体回滚，但不把底层 SQL 错误回显给用户
+                    \Log::error('newPeriodLog create failed: ' . $e->getMessage());
                     throw new \Exception(__('Save failed'));
                 }
             } else {
@@ -413,9 +435,7 @@ class UserController extends Controller
         if (!$user) {
             abort(500, __('The user does not exist'));
         }
-        if ($request->input('transfer_amount') > $user->commission_balance) {
-            abort(500, __('Insufficient commission balance'));
-        }
+        $transferAmount = (int)$request->input('transfer_amount');
         DB::beginTransaction();
         $order = new Order();
         $orderService = new OrderService($order);
@@ -423,18 +443,27 @@ class UserController extends Controller
         $order->plan_id = 0;
         $order->period = 'deposit';
         $order->trade_no = Helper::generateOrderNo();
-        $order->total_amount = $request->input('transfer_amount');
+        $order->total_amount = $transferAmount;
 
         $orderService->setOrderType($user);
         $orderService->setInvite($user);
 
-        $user->commission_balance = $user->commission_balance - $request->input('transfer_amount');
-        $user->balance = $user->balance + $request->input('transfer_amount');
+        $affected = User::where('id', $user->id)
+            ->where('commission_balance', '>=', $transferAmount)
+            ->update([
+                'commission_balance' => DB::raw("commission_balance - {$transferAmount}"),
+                'balance' => DB::raw("balance + {$transferAmount}")
+            ]);
+        if ($affected !== 1) {
+            DB::rollBack();
+            abort(500, __('Insufficient commission balance'));
+        }
+
         $order->status = 3;
         $order->total_amount = 0;
-        $order->surplus_amount = $request->input('transfer_amount');
+        $order->surplus_amount = $transferAmount;
         $order->callback_no = '佣金划转 Commission transfer';
-        if (!$order->save()||!$user->save()) {
+        if (!$order->save()) {
             DB::rollback();
             abort(500, __('Transfer failed'));
         }
@@ -464,6 +493,45 @@ class UserController extends Controller
         }
         return response([
             'data' => $url
+        ]);
+    }
+
+    public function deleteAccount(Request $request)
+    {
+        // 获取当前用户
+        $user = User::find($request->user['id']);
+        if (!$user) {
+            abort(500, __('The user does not exist'));
+        }
+        
+        DB::beginTransaction();
+        try {
+            // 清除会话
+            $authService = new AuthService($user);
+            $authService->removeAllSession();
+            
+            // 删除关联数据（复用现有逻辑）
+            Order::where('user_id', $user->id)->delete();
+            User::where('invite_user_id', $user->id)->update(['invite_user_id' => null]);
+            InviteCode::where('user_id', $user->id)->delete();
+            
+            $tickets = Ticket::where('user_id', $user->id)->get();
+            foreach($tickets as $ticket) {
+                TicketMessage::where('ticket_id', $ticket->id)->delete();
+            }
+            Ticket::where('user_id', $user->id)->delete();
+            
+            // 删除用户
+            $user->delete();
+            
+            DB::commit();
+        } catch (\Exception $e) {
+            DB::rollBack();
+            abort(500, __('Failed to delete account'));
+        }
+        
+        return response([
+            'data' => true
         ]);
     }
 }
